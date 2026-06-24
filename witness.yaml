@@ -1,0 +1,21 @@
+name: "TodoMVC QA"
+target: https://todomvc.com/examples/react/dist/
+browser: chrome
+steps:
+  - action: navigate
+    value: https://todomvc.com/examples/react/dist/
+  - action: type
+    target: "New Todo Input"
+    value: "Buy groceries"
+  - action: press_key
+    key: enter
+  - wait: 1
+  - assert:
+      text_contains: "Buy groceries"
+      text_contains_alt: "1 item left!"
+  - action: click
+    target: "checkbox near Buy groceries"
+  - wait: 1
+  - assert:
+      text_contains: "0 items left!"
+      text_contains_alt: "Clear completed"
