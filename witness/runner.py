@@ -8,24 +8,72 @@ from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Optional
+from urllib.parse import urlparse
 
 from .spec import ActionStep, AssertStep, TestSpec
 
 
 CUA_DRIVER = "cua-driver.exe" if sys.platform == "win32" else "cua-driver"
 
+# Whitelist of allowed cua-driver tools — prevents command injection via YAML
+ALLOWED_TOOLS = {
+    "launch_app", "get_window_state", "list_windows",
+    "click", "set_value", "press_key", "scroll",
+    "start_recording", "stop_recording",
+}
+
+# Allowed single-key inputs — blocks dangerous key combos
+ALLOWED_KEYS = {
+    "return", "enter", "tab", "escape", "space", "backspace",
+    "delete", "up", "down", "left", "right", "home", "end",
+    "pageup", "pagedown", "f1", "f2", "f3", "f4", "f5", "f6",
+    "f7", "f8", "f9", "f10", "f11", "f12",
+}
+
+# Max test spec limits — prevents resource exhaustion
+MAX_STEPS = 200
+MAX_TIMEOUT = 60
+
 
 def cua_call(tool: str, args: dict) -> dict:
-    """Call a cua-driver tool via CLI and return parsed JSON result."""
+    """Call a cua-driver tool via CLI and return parsed JSON result.
+
+    Validates tool name against whitelist to prevent command injection.
+    """
+    if tool not in ALLOWED_TOOLS:
+        raise ValueError(f"Disallowed tool: {tool}")
+
     payload = json.dumps(args)
     cmd = [CUA_DRIVER, "call", tool, payload]
-    result = subprocess.run(cmd, capture_output=True, text=True, timeout=30)
+
+    timeout = min(args.get("timeout", 30), MAX_TIMEOUT)
+    result = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+
     if result.returncode != 0:
-        raise RuntimeError(f"cua-driver {tool} failed: {result.stderr.strip()}")
+        # Sanitize error — don't leak system paths
+        raise RuntimeError(f"Desktop automation command failed: {tool}")
+
     try:
         return json.loads(result.stdout)
     except json.JSONDecodeError:
         return {"raw": result.stdout}
+
+
+def validate_url(url: str) -> bool:
+    """Only allow http/https URLs — block file:// and other schemes."""
+    try:
+        parsed = urlparse(url)
+        return parsed.scheme in ("http", "https") and bool(parsed.netloc)
+    except Exception:
+        return False
+
+
+def validate_key(key: str) -> bool:
+    """Only allow safe single keys — block arbitrary key injection."""
+    if key in ALLOWED_KEYS:
+        return True
+    # Single alphanumeric character
+    return len(key) == 1 and key.isalnum()
 
 
 @dataclass
@@ -65,6 +113,9 @@ class WitnessRunner:
 
     def run(self) -> RunResult:
         """Execute all steps and return results."""
+        if len(self.spec.steps) > MAX_STEPS:
+            raise ValueError(f"Too many steps: {len(self.spec.steps)} > {MAX_STEPS}")
+
         self._start_recording()
         try:
             self._launch_browser()
@@ -144,6 +195,11 @@ class WitnessRunner:
 
     def _execute_steps(self):
         for i, step in enumerate(self.spec.steps):
+            if i >= MAX_STEPS:
+                self.result.steps.append(StepResult(i, "limit", f"Step limit {MAX_STEPS} exceeded", "error"))
+                self.result.errors += 1
+                break
+
             print(f"  [{i+1}/{len(self.spec.steps)}] ", end="")
             if isinstance(step, ActionStep):
                 sr = self._execute_action(i, step)
@@ -173,7 +229,7 @@ class WitnessRunner:
             elif step.action == "press_key":
                 return self._do_press_key(i, step)
             elif step.action == "wait":
-                seconds = step.seconds or 1
+                seconds = min(step.seconds or 1, 30)
                 time.sleep(seconds)
                 return StepResult(i, "action", f"Wait {seconds}s", "pass")
             elif step.action == "scroll":
@@ -193,6 +249,9 @@ class WitnessRunner:
 
     def _do_navigate(self, i: int, step: ActionStep) -> StepResult:
         url = step.value or step.target
+        if url and not validate_url(url):
+            return StepResult(i, "action", f"Navigate to {url}", "error", f"Invalid URL: must be http/https")
+
         # Set address bar value
         state = self._capture()
         addr_bar = None
@@ -200,9 +259,10 @@ class WitnessRunner:
             if "address" in (el.get("label") or "").lower() or "search" in (el.get("help") or "").lower():
                 addr_bar = el.get("element_index")
                 break
-        if addr_bar:
+        if addr_bar and url:
             cua_call("set_value", {"pid": self.pid, "window_id": self.window_id, "element_index": addr_bar, "value": url})
-        cua_call("press_key", {"pid": self.pid, "key": "return"})
+        if url:
+            cua_call("press_key", {"pid": self.pid, "key": "return"})
         time.sleep(2)  # Wait for page load + new window
         self._refresh_window()
         return StepResult(i, "action", f"Navigate to {url}", "pass")
@@ -225,13 +285,18 @@ class WitnessRunner:
         return StepResult(i, "action", f"Click '{step.target}'", "pass")
 
     def _do_press_key(self, i: int, step: ActionStep) -> StepResult:
-        cua_call("press_key", {"pid": self.pid, "key": step.key or "return"})
+        key = step.key or "return"
+        if not validate_key(key):
+            return StepResult(i, "action", f"Press '{key}'", "error", f"Invalid key: {key}")
+        cua_call("press_key", {"pid": self.pid, "key": key})
         time.sleep(0.3)
-        return StepResult(i, "action", f"Press '{step.key}'", "pass")
+        return StepResult(i, "action", f"Press '{key}'", "pass")
 
     def _do_scroll(self, i: int, step: ActionStep) -> StepResult:
         direction = step.value or "down"
-        amount = int(step.seconds or 3)
+        if direction not in ("up", "down", "left", "right"):
+            return StepResult(i, "action", f"Scroll {direction}", "error", f"Invalid direction: {direction}")
+        amount = min(int(step.seconds or 3), 50)
         cua_call("scroll", {"pid": self.pid, "direction": direction, "amount": amount})
         return StepResult(i, "action", f"Scroll {direction} x{amount}", "pass")
 
